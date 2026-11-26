@@ -1,0 +1,19 @@
+[Unit]
+Description=Forge AI App Workshop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/atoms-demo
+Environment=NODE_ENV=production
+ExecStart=/root/.nvm/versions/node/v22.18.0/bin/node --env-file-if-exists=.env.local ./node_modules/next/dist/bin/next start --hostname 0.0.0.0
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
