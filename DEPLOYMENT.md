@@ -75,10 +75,10 @@ sudo chown -R forge:forge /opt/forge/current
 
 ## 4. systemd 进程管理
 
-当前机器的单元文件直接在 `/data/atoms-demo` 用 Node 22 启动，并读取项目里的 `.env.local`（含 `PORT`）。安装并设为开机自启：
+当前机器的单元文件直接在 `/data/forge` 用 Node 22 启动，并读取项目里的 `.env.local`（含 `PORT`）。安装并设为开机自启：
 
 ```bash
-sudo cp /data/atoms-demo/deploy/forge.service /etc/systemd/system/forge.service
+sudo cp /data/forge/deploy/forge.service /etc/systemd/system/forge.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now forge
 sudo systemctl status forge

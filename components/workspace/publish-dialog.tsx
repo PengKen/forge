@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import type { GalleryCategory } from "@/lib/gallery-data";
 import type { WorkspaceProject } from "@/lib/generation-types";
-import { withoutBasePath } from "@/lib/base-path";
+import { withBasePath, withoutBasePath } from "@/lib/base-path";
 
 const categories: GalleryCategory[] = ["效率工具", "生活方式", "创意互动"];
 
@@ -40,7 +40,7 @@ export function PublishDialog({
     setPending(true);
     setError("");
     try {
-      const response = await fetch("/atoms/api/apps", {
+      const response = await fetch(withBasePath("/api/apps"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

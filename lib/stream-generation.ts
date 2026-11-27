@@ -14,6 +14,17 @@ export async function streamGeneration(
   });
   if (!response.ok || !response.body) throw new Error(`请求失败 (${response.status})`);
 
+  let jobId: string | undefined;
+  // Jobs outlive the request, so an abort here must cancel the server job explicitly.
+  const cancel = () => {
+    if (jobId) {
+      void fetch(withBasePath(`/api/generate?job=${encodeURIComponent(jobId)}`), {
+        method: "DELETE",
+      }).catch(() => undefined);
+    }
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -26,7 +37,10 @@ export async function streamGeneration(
     for (const chunk of chunks) {
       const line = chunk.split("\n").find((item) => item.startsWith("data:"));
       if (!line) continue;
-      onEvent(JSON.parse(line.slice(5).trim()) as GenerationEvent);
+      const event = JSON.parse(line.slice(5).trim()) as GenerationEvent;
+      if (event.type === "job") jobId = event.id;
+      else onEvent(event);
     }
   }
+  signal.removeEventListener("abort", cancel);
 }

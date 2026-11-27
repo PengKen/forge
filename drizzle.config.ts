@@ -3,16 +3,12 @@ import { defineConfig } from "drizzle-kit";
 
 config({ path: ".env.local" });
 
-if (!process.env.DATABASE_URL) {
-  throw new Error("DATABASE_URL 未配置");
-}
-
 export default defineConfig({
   dialect: "mysql",
   schema: "./lib/db/schema.ts",
   out: "./drizzle",
   dbCredentials: {
-    url: process.env.DATABASE_URL,
+    url: process.env.DATABASE_URL || "mysql://root@127.0.0.1:3306/forge",
   },
   strict: true,
   verbose: true,

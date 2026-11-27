@@ -11,6 +11,7 @@ import {
   ExternalLink,
   MonitorPlay,
   PencilLine,
+  RefreshCw,
   Sparkles,
   X,
 } from "lucide-react";
@@ -24,6 +25,7 @@ import {
   createWorkspaceFromGallery,
 } from "@/lib/gallery-storage";
 import { AccountMenu } from "@/components/auth/account-menu";
+import { withPreviewGuard } from "@/lib/preview-doc";
 
 const AppFrame = ({
   app,
@@ -34,7 +36,7 @@ const AppFrame = ({
 }) => (
   <iframe
     title={`${app.title}预览`}
-    srcDoc={app.html}
+    srcDoc={withPreviewGuard(app.html)}
     sandbox="allow-scripts allow-forms allow-modals"
     className={`h-full w-full bg-white ${interactive ? "" : "pointer-events-none"}`}
     loading="lazy"
@@ -47,6 +49,7 @@ export function GalleryClient({ cloudApps = [] }: { cloudApps?: GalleryApp[] }) 
   const [selected, setSelected] = useState<GalleryApp | null>(null);
   const [tab, setTab] = useState<"preview" | "code">("preview");
   const [copied, setCopied] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   const apps = useMemo(() => {
     const all = [...cloudApps, ...builtinGalleryApps];
@@ -234,7 +237,16 @@ export function GalleryClient({ cloudApps = [] }: { cloudApps?: GalleryApp[] }) 
                 >
                   {copied ? <Check size={16} /> : <Clipboard size={16} />}
                 </button>
-              ) : null}
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setRefreshKey((key) => key + 1)}
+                  className="rounded-lg border border-border p-2 text-muted hover:text-foreground"
+                  title="刷新预览"
+                >
+                  <RefreshCw size={16} />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => continueCreating(selected)}
@@ -254,7 +266,7 @@ export function GalleryClient({ cloudApps = [] }: { cloudApps?: GalleryApp[] }) 
             <div className="min-h-0 flex-1 bg-surface-muted p-2 sm:p-4">
               {tab === "preview" ? (
                 <div className="h-full overflow-hidden rounded-xl border border-border bg-white">
-                  <AppFrame app={selected} interactive />
+                  <AppFrame key={refreshKey} app={selected} interactive />
                 </div>
               ) : (
                 <pre className="h-full overflow-auto rounded-xl bg-[#111827] p-5 text-xs leading-6 text-slate-200">

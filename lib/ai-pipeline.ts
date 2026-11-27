@@ -1,10 +1,16 @@
 import { STYLE_HINTS, SYSTEM_PROMPTS, formatHistory } from "./agent-prompts";
-import type {
-  AgentId,
-  GenerateRequest,
-  GenerationEvent,
-  LaneInfo,
-  ReviewResult,
+import {
+  DIMENSION_LABELS,
+  FUSED_STYLE,
+  REVIEW_DIMENSIONS,
+  type AgentId,
+  type FusionRequest,
+  type FusionSource,
+  type GenerateRequest,
+  type GenerationEvent,
+  type LaneInfo,
+  type ReviewDimension,
+  type ReviewResult,
 } from "./generation-types";
 import { extractHtml } from "./html-utils";
 import { streamChat } from "./openai-stream";
@@ -13,12 +19,26 @@ type Emit = (event: GenerationEvent) => void;
 
 const MAX_REPAIR_ATTEMPTS = 3;
 
-const clampReview = (value: Partial<ReviewResult>): ReviewResult => ({
-  pass: Boolean(value.pass),
-  score: Math.max(0, Math.min(100, Number(value.score) || 0)),
-  issues: Array.isArray(value.issues) ? value.issues.map(String) : [],
-  summary: String(value.summary || "审查完成"),
-});
+const clampScore = (value: unknown) => Math.max(0, Math.min(100, Number(value) || 0));
+
+const clampReview = (value: Partial<ReviewResult>): ReviewResult => {
+  const dimensions: Partial<Record<ReviewDimension, number>> = {};
+  const highlights: Partial<Record<ReviewDimension, string>> = {};
+  for (const dimension of REVIEW_DIMENSIONS) {
+    const score = value.dimensions?.[dimension];
+    if (score !== undefined && score !== null) dimensions[dimension] = clampScore(score);
+    const highlight = value.highlights?.[dimension];
+    if (highlight) highlights[dimension] = String(highlight);
+  }
+  return {
+    pass: Boolean(value.pass),
+    score: clampScore(value.score),
+    issues: Array.isArray(value.issues) ? value.issues.map(String) : [],
+    summary: String(value.summary || "审查完成"),
+    ...(Object.keys(dimensions).length ? { dimensions } : {}),
+    ...(Object.keys(highlights).length ? { highlights } : {}),
+  };
+};
 
 const parseJson = <T>(text: string, fallback: T): T => {
   try {
@@ -55,6 +75,7 @@ async function runStage(
       temperature,
       signal,
       onToken: (text) => emit({ type: "token", agent, text, ...lane }),
+      onReasoning: (text) => emit({ type: "token", agent, text, reasoning: true, ...lane }),
     },
   );
   emit({ type: "stage_end", agent, output, ...lane });
@@ -95,10 +116,11 @@ async function engineerHtml(
   signal: AbortSignal,
   lane?: LaneInfo,
   temperature = 0.6,
+  system: string = SYSTEM_PROMPTS.engineer,
 ) {
   const output = await runStage(
     "engineer",
-    SYSTEM_PROMPTS.engineer,
+    system,
     input,
     emit,
     signal,
@@ -329,6 +351,76 @@ async function raceGeneration(
   emit({ type: "recommend", ...winner.lane });
 }
 
+const fusionPlan = (fusion: FusionRequest) => {
+  const base = fusion.sources.find((source) => source.lane === fusion.baseLane) || fusion.sources[0];
+  const donors = new Map<number, FusionSource>();
+  const notes = REVIEW_DIMENSIONS.flatMap((dimension) => {
+    const source = fusion.sources.find((item) => item.lane === fusion.picks[dimension]);
+    if (!source || source.lane === base.lane) return [];
+    donors.set(source.lane, source);
+    const highlight = source.review.highlights?.[dimension] || "该维度得分最高，请对比底稿找出差异后吸收";
+    return [`- ${DIMENSION_LABELS[dimension]}：采用第 ${source.lane} 路（${source.style}）的做法。${highlight}`];
+  });
+  const lane: LaneInfo = {
+    lane: Math.max(...fusion.sources.map((source) => source.lane)) + 1,
+    model: process.env.OPENAI_MODEL || "Forge Mock",
+    style: FUSED_STYLE,
+  };
+  return { base, donors: [...donors.values()], notes, lane };
+};
+
+function finishFusion(
+  fusion: FusionRequest,
+  lane: LaneInfo,
+  review: ReviewResult,
+  emit: Emit,
+) {
+  const best = [...fusion.sources].sort((a, b) => b.review.score - a.review.score)[0];
+  const improved = review.score > best.review.score;
+  emit({
+    type: "fusion",
+    lane: lane.lane,
+    score: review.score,
+    baselineLane: best.lane,
+    baselineScore: best.review.score,
+    improved,
+  });
+  emit(
+    improved
+      ? { type: "recommend", ...lane }
+      : { type: "recommend", lane: best.lane, style: best.style },
+  );
+}
+
+async function fuseGeneration(
+  prompt: string,
+  fusion: FusionRequest,
+  emit: Emit,
+  signal: AbortSignal,
+) {
+  const { base, donors, notes, lane } = fusionPlan(fusion);
+  const donorSections = donors
+    .map((source) => `### 第 ${source.lane} 路（${source.style}）\n${source.html}`)
+    .join("\n\n");
+  const html = await engineerHtml(
+    `原始需求：${prompt}
+
+底稿：第 ${base.lane} 路（${base.style}），审查 ${base.review.score} 分。
+${notes.length ? `需要从其他方案吸收的优点：\n${notes.join("\n")}` : "各维度都以底稿为最好，请只修复底稿的审查问题。"}
+${base.review.issues.length ? `\n底稿待修复问题：\n- ${base.review.issues.join("\n- ")}\n` : ""}
+底稿 HTML：
+${base.html}
+${donorSections ? `\n参考方案 HTML：\n${donorSections}` : ""}`,
+    emit,
+    signal,
+    lane,
+    0.4,
+    SYSTEM_PROMPTS.fusion,
+  );
+  const { review } = await reviewAndRepair(prompt, html, emit, signal, lane);
+  finishFusion(fusion, lane, review, emit);
+}
+
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     const timer = setTimeout(resolve, ms);
@@ -357,20 +449,26 @@ async function mockStage(
   emit({ type: "stage_end", agent, output, ...lane });
 }
 
-const mockHtml = (prompt: string, style: string, index = 0) => {
-  const palettes = [
-    ["#4f46e5", "#eef2ff"],
-    ["#ea580c", "#fff7ed"],
-    ["#0f766e", "#f0fdfa"],
-  ];
-  const [accent, soft] = palettes[index % palettes.length];
-  const safePrompt = prompt.replace(/[<>&"']/g, (char) => ({
+const escapeHtml = (value: string) =>
+  value.replace(/[<>&"']/g, (char) => ({
     "<": "&lt;",
     ">": "&gt;",
     "&": "&amp;",
     '"': "&quot;",
     "'": "&#39;",
   })[char] || char);
+
+const mockHtml = (prompt: string, style: string, index = 0, notes: string[] = []) => {
+  const palettes = [
+    ["#4f46e5", "#eef2ff"],
+    ["#ea580c", "#fff7ed"],
+    ["#0f766e", "#f0fdfa"],
+  ];
+  const [accent, soft] = palettes[index % palettes.length];
+  const safePrompt = escapeHtml(prompt);
+  const fusedFrom = notes.length
+    ? `<div class="card" style="margin-top:22px"><b>融合来源</b><p>${notes.map(escapeHtml).join("<br>")}</p></div>`
+    : "";
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Forge 示例应用</title><style>
@@ -385,10 +483,72 @@ button{margin-top:28px;border:0;border-radius:12px;padding:13px 18px;background:
 <h1>你的想法，已经可以体验</h1><p>${safePrompt}</p><div class="grid">
 <div class="card"><b>清晰结构</b><p>响应式页面与明确的信息层级。</p></div>
 <div class="card"><b>即时交互</b><p>点击按钮即可体验内联 JavaScript。</p></div>
-<div class="card"><b>单文件交付</b><p>无需后端依赖，可直接部署。</p></div></div>
+<div class="card"><b>单文件交付</b><p>无需后端依赖，可直接部署。</p></div></div>${fusedFrom}
 <button id="action">立即体验</button><p id="result" aria-live="polite"></p></section></main>
 <script>document.querySelector('#action').onclick=()=>{document.querySelector('#result').textContent='✓ 交互运行正常，欢迎继续提出修改。'}</script></body></html>`;
 };
+
+const MOCK_DIMENSIONS: Pick<ReviewResult, "dimensions" | "highlights">[] = [
+  {
+    dimensions: { visual: 93, interaction: 82, completeness: 86, robustness: 91 },
+    highlights: {
+      visual: "大面积留白配合细描边卡片，层次克制清晰",
+      interaction: "",
+      completeness: "",
+      robustness: "",
+    },
+  },
+  {
+    dimensions: { visual: 92, interaction: 97, completeness: 95, robustness: 92 },
+    highlights: {
+      visual: "",
+      interaction: "按钮点击后有即时文字反馈和过渡动效",
+      completeness: "",
+      robustness: "按钮事件做了空值判断，窄屏下布局不溢出",
+    },
+  },
+  {
+    dimensions: { visual: 88, interaction: 90, completeness: 97, robustness: 89 },
+    highlights: {
+      visual: "",
+      interaction: "",
+      completeness: "三张功能卡片完整覆盖需求要点",
+      robustness: "",
+    },
+  },
+];
+
+async function mockFusion(
+  prompt: string,
+  fusion: FusionRequest,
+  emit: Emit,
+  signal: AbortSignal,
+) {
+  const { base, notes, lane } = fusionPlan(fusion);
+  const visualSource = fusion.sources.find((source) => source.lane === fusion.picks.visual) || base;
+  const html = mockHtml(prompt, FUSED_STYLE, visualSource.lane - 1, [
+    `底稿：第 ${base.lane} 路（${base.style}）`,
+    ...notes.map((note) => note.replace(/^- /, "")),
+  ]);
+  await mockStage("engineer", `\`\`\`html\n${html}\n\`\`\``, emit, signal, lane);
+  emit({ type: "html", html, ...lane });
+  const dimensions: Partial<Record<ReviewDimension, number>> = {};
+  for (const dimension of REVIEW_DIMENSIONS) {
+    const picked = fusion.sources.find((source) => source.lane === fusion.picks[dimension]) || base;
+    dimensions[dimension] = picked.review.dimensions?.[dimension] ?? picked.review.score;
+  }
+  const values = Object.values(dimensions);
+  const result: ReviewResult = {
+    pass: true,
+    score: Math.round(values.reduce((sum, value) => sum + value, 0) / values.length),
+    issues: [],
+    summary: "融合版保留了底稿结构，并吸收了各路方案的优势维度。",
+    dimensions,
+  };
+  await mockStage("reviewer", JSON.stringify(result), emit, signal, lane);
+  emit({ type: "review", result, ...lane });
+  finishFusion(fusion, lane, result, emit);
+}
 
 async function mockPipeline(request: GenerateRequest, emit: Emit, signal: AbortSignal) {
   if (request.mode === "plan") {
@@ -444,6 +604,7 @@ async function mockPipeline(request: GenerateRequest, emit: Emit, signal: AbortS
         score: scores[index],
         issues: [],
         summary: "核心功能、响应式布局和交互均通过检查。",
+        ...MOCK_DIMENSIONS[index],
       };
       await mockStage("reviewer", JSON.stringify(result), emit, signal, info);
       emit({ type: "review", result, ...info });
@@ -460,6 +621,11 @@ export async function runGeneration(
   emit: Emit,
   signal: AbortSignal,
 ) {
+  if (request.fusion) {
+    const fuse = process.env.OPENAI_API_KEY ? fuseGeneration : mockFusion;
+    await fuse(request.prompt, request.fusion, emit, signal);
+    return;
+  }
   if (!process.env.OPENAI_API_KEY) {
     await mockPipeline(request, emit, signal);
     return;

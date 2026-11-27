@@ -15,14 +15,22 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import type {
-  ChatMessage,
-  GenerateRequest,
-  GenerationEvent,
-  StepRecord,
-  WorkspaceProject,
-  WorkspaceVersion,
+import {
+  DIMENSION_LABELS,
+  FUSED_STYLE,
+  REVIEW_DIMENSIONS,
+  type ActiveRun,
+  type ChatMessage,
+  type FusionOutcome,
+  type FusionRequest,
+  type GenerateRequest,
+  type GenerationEvent,
+  type StepRecord,
+  type WorkspaceProject,
+  type WorkspaceVersion,
 } from "@/lib/generation-types";
+import { withBasePath } from "@/lib/base-path";
+import { createId } from "@/lib/create-id";
 import { extractHtml } from "@/lib/html-utils";
 import {
   START_PLAN_KEY,
@@ -36,6 +44,7 @@ import { saveWorkspaceVersion } from "@/lib/version-storage";
 import { AccountMenu } from "@/components/auth/account-menu";
 import { AgentStep } from "./agent-step";
 import { RequirementCard } from "@/components/plan/requirement-card";
+import type { FusionPicks } from "./fusion-panel";
 import { LaneState, PreviewPanel } from "./preview-panel";
 import { PublishDialog } from "./publish-dialog";
 import { VersionHistory } from "./version-history";
@@ -43,8 +52,90 @@ import { VersionHistory } from "./version-history";
 const STORAGE_KEY = "forge-workspace-projects-v1";
 const styles = ["极简", "活泼", "专业"];
 
+const describeFusion = (fusion: FusionRequest) => {
+  const borrowed = REVIEW_DIMENSIONS.filter((dimension) => fusion.picks[dimension] !== fusion.baseLane)
+    .map((dimension) => `${DIMENSION_LABELS[dimension]}取第 ${fusion.picks[dimension]} 路`);
+  return `融合各路优点：以第 ${fusion.baseLane} 路为底稿${borrowed.length ? `，${borrowed.join("，")}` : ""}。`;
+};
+
+const describeFusionOutcome = (outcome: FusionOutcome) =>
+  outcome.improved
+    ? `融合版审查 ${outcome.score} 分，高于最好的单路方案（第 ${outcome.baselineLane} 路，${outcome.baselineScore} 分），已推荐融合版。`
+    : `融合版审查 ${outcome.score} 分，没有超过第 ${outcome.baselineLane} 路的 ${outcome.baselineScore} 分，仍推荐第 ${outcome.baselineLane} 路。`;
+
+const restoreLanes = (project: WorkspaceProject): LaneState[] =>
+  project.activeRun?.jobId
+    ? project.lanes || []
+    : (project.lanes || []).map((lane) =>
+        lane.status === "waiting" || lane.status === "running" ? { ...lane, status: "stopped" } : lane,
+      );
+
+class JobLostError extends Error {
+  constructor() {
+    super("生成任务已失效（服务可能重启过），请重新发送需求。");
+  }
+}
+
+const jobUrl = (jobId: string, from?: number) =>
+  withBasePath(
+    `/api/generate?job=${encodeURIComponent(jobId)}${from === undefined ? "" : `&from=${from}`}`,
+  );
+
+// Projects without a resumable job can't make further progress, so in-flight steps are closed out.
+const settleSteps = (project: WorkspaceProject): WorkspaceProject =>
+  project.activeRun?.jobId
+    ? project
+    : project.activeRun ||
+        project.steps.some((step) => step.status === "running" || step.status === "waiting")
+    ? {
+        ...project,
+        activeRun: undefined,
+        steps: project.steps.map((step) =>
+          step.status === "running" || step.status === "waiting"
+            ? { ...step, status: "stopped", thinking: undefined, output: step.output || "生成已中断。" }
+            : step,
+        ),
+      }
+    : project;
+
+const readProjects = (): WorkspaceProject[] => {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    return stored ? (JSON.parse(stored) as WorkspaceProject[]) : [];
+  } catch {
+    localStorage.removeItem(STORAGE_KEY);
+    return [];
+  }
+};
+
+const mergeProject = (list: WorkspaceProject[], project: WorkspaceProject) =>
+  [project, ...list.filter((item) => item.id !== project.id)].sort((a, b) => b.updatedAt - a.updatedAt);
+
+const withoutEngineerOutput = (project: WorkspaceProject): WorkspaceProject => ({
+  ...project,
+  steps: project.steps.map((step) =>
+    step.agent === "engineer" ? { ...step, output: "（代码已省略，见预览）" } : step,
+  ),
+});
+
+const saveProjects = (list: WorkspaceProject[]) => {
+  const attempts = [
+    list,
+    list.map((item, index) => (index === 0 ? item : withoutEngineerOutput(item))),
+    list.map(withoutEngineerOutput),
+  ];
+  for (const attempt of attempts) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(attempt));
+      return;
+    } catch {
+      // Browser storage is full; retry with the duplicated HTML stripped from engineer steps.
+    }
+  }
+};
+
 const createProject = (): WorkspaceProject => ({
-  id: crypto.randomUUID(),
+  id: createId(),
   title: "未命名项目",
   messages: [],
   steps: [],
@@ -81,6 +172,10 @@ export function WorkspaceClient() {
   const hydrated = useRef(false);
   const pendingStartId = useRef<string | null>(null);
   const startedPlan = useRef(false);
+  const jobRef = useRef<string | undefined>(undefined);
+  const stopRequested = useRef(false);
+  const pendingSave = useRef<WorkspaceProject | null>(null);
+  const saveTimer = useRef<number | undefined>(undefined);
 
   const updateProject = useCallback((update: (value: WorkspaceProject) => WorkspaceProject) => {
     setProject((current) => {
@@ -90,6 +185,35 @@ export function WorkspaceClient() {
       return next;
     });
   }, []);
+
+  // Stops listening without cancelling the server job; reopening the project resumes it.
+  const detach = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    jobRef.current = undefined;
+    setGenerating(false);
+  }, []);
+
+  const abandonRun = useCallback(
+    (previousHtml: string, message: string, status: "stopped" | "error", note: string) => {
+      updateProject((value) => ({
+        ...value,
+        html: previousHtml,
+        activeRun: undefined,
+        steps: value.steps.map((step) =>
+          step.status === "running" || step.status === "waiting"
+            ? { ...step, status, thinking: undefined, output: step.output || note }
+            : step,
+        ),
+        messages: [...value.messages, { role: "assistant", content: message }],
+        updatedAt: Date.now(),
+      }));
+      setLanes((currentLanes) =>
+        currentLanes.map((lane) => (lane.status === "done" ? lane : { ...lane, status })),
+      );
+    },
+    [updateProject],
+  );
 
   useEffect(() => {
     const id = searchParams.get("id");
@@ -107,29 +231,22 @@ export function WorkspaceClient() {
     }
     if (hydrated.current && !forceNew && id === projectRef.current?.id) return;
 
-    const stored = localStorage.getItem(STORAGE_KEY);
-    let list: WorkspaceProject[] = [];
-    try {
-      list = stored ? (JSON.parse(stored) as WorkspaceProject[]) : [];
-    } catch {
-      localStorage.removeItem(STORAGE_KEY);
-    }
+    const list = readProjects();
     setProjects(list);
-    const selected = forceNew
-      ? createProject()
-      : list.find((item) => item.id === id) || createProject();
+    const stored = list.find((item) => item.id === id);
+    const selected = forceNew || !stored ? createProject() : settleSteps(stored);
     if (starting || requestedNew) {
       pendingStartId.current = selected.id;
       startedPlan.current = false;
     }
 
-    abortRef.current?.abort();
+    detach();
     projectRef.current = selected;
     setProject(selected);
-    setLanes([]);
-    setRecommended(undefined);
+    setLanes(restoreLanes(selected));
+    setRecommended(selected.recommendedLane);
     setHistoryOpen(false);
-    setMobileTab("chat");
+    setMobileTab(selected.lanes?.length || selected.html ? "preview" : "chat");
     autoStarted.current = false;
     const nextRace = Number(searchParams.get("race"));
     setRace(nextRace === 2 || nextRace === 3 ? nextRace : 0);
@@ -144,74 +261,72 @@ export function WorkspaceClient() {
       params.set("id", selected.id);
       router.replace(`/workspace?${params.toString()}`);
     }
-  }, [router, searchParams]);
+  }, [detach, router, searchParams]);
 
   useEffect(() => {
     if (!project || !hydrated.current) return;
-    const timer = setTimeout(() => {
+    pendingSave.current = project;
+    if (saveTimer.current !== undefined) return;
+    // Throttle rather than debounce: streaming updates arrive continuously and would postpone a debounced save forever.
+    saveTimer.current = window.setTimeout(() => {
+      saveTimer.current = undefined;
+      const latest = pendingSave.current;
+      pendingSave.current = null;
+      if (!latest) return;
       setProjects((current) => {
-        const next = [project, ...current.filter((item) => item.id !== project.id)].sort(
-          (a, b) => b.updatedAt - a.updatedAt,
-        );
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        const next = mergeProject(current, latest);
+        saveProjects(next);
         return next;
       });
     }, 250);
-    return () => clearTimeout(timer);
   }, [project]);
 
-  const run = useCallback(
-    async (
-      prompt: string,
-      selectedRace: 0 | 2 | 3,
-      options?: { approvedPlan?: string },
-    ) => {
-      const current = projectRef.current;
-      if (!current || generating || !prompt.trim()) return;
+  useEffect(() => {
+    const flush = () => {
+      const latest = pendingSave.current;
+      if (!latest) return;
+      pendingSave.current = null;
+      saveProjects(mergeProject(readProjects(), latest));
+    };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
 
-      const approvedPlan = options?.approvedPlan;
-      const planning = workflow === "plan" && !approvedPlan;
-      const previousHtml = current.html;
-      const first = current.messages.length === 0;
-      const activeRace = !current.html && !fast && !planning ? selectedRace : 0;
-      const userMessage = { role: "user" as const, content: prompt.trim() };
-      const history = approvedPlan ? current.messages : [...current.messages, userMessage];
-      if (!approvedPlan) {
-        updateProject((value) => ({
-          ...value,
-          title: first ? prompt.trim().slice(0, 20) : value.title,
-          messages: [...value.messages, userMessage],
-          updatedAt: Date.now(),
-        }));
-      }
-      setGenerating(true);
-      setPlanDraft(null);
-      setSelections({});
-      setRecommended(undefined);
-      setMobileTab(planning ? "chat" : "preview");
+  useEffect(() => {
+    updateProject((value) => {
+      const unchanged =
+        value.recommendedLane === recommended &&
+        (value.lanes === lanes || (!value.lanes?.length && !lanes.length));
+      if (unchanged) return value;
+      return { ...value, lanes: lanes.length ? lanes : undefined, recommendedLane: recommended };
+    });
+  }, [lanes, recommended, updateProject]);
 
-      if (activeRace) {
-        setLanes(
-          Array.from({ length: activeRace }, (_, index) => ({
-            lane: index + 1,
-            model: "准备模型…",
-            style: styles[index],
-            html: "",
-            status: "waiting" as const,
-          })),
-        );
-      } else {
-        setLanes([]);
-      }
-
+  const follow = useCallback(
+    async (run: ActiveRun, request: (signal: AbortSignal) => Promise<Response>) => {
+      const ctx: ActiveRun = { ...run };
+      const projectId = projectRef.current?.id;
       const controller = new AbortController();
       abortRef.current = controller;
+      stopRequested.current = false;
+      jobRef.current = ctx.jobId;
+      setGenerating(true);
       const engineerStreams = new Map<string, string>();
+      for (const step of projectRef.current?.steps || []) {
+        if (step.agent === "engineer" && step.status === "running") {
+          engineerStreams.set(String(step.lane || 0), step.output);
+        }
+      }
       const previewTimers = new Map<string, ReturnType<typeof setTimeout>>();
-      let latestHtml = previousHtml;
-      let generationError = false;
-      const planParts: string[] = [];
-      const repairWarnings: string[] = [];
+      let latestHtml = projectRef.current?.html || "";
+      let finished = false;
+      const syncRun = () => {
+        const snapshot = { ...ctx };
+        updateProject((value) => ({ ...value, activeRun: snapshot }));
+      };
 
       const applyPreview = (html: string, event: Partial<GenerationEvent>) => {
         if ("lane" in event && typeof event.lane === "number") {
@@ -236,7 +351,7 @@ export function WorkspaceClient() {
       const handleEvent = (event: GenerationEvent) => {
         if (event.type === "stage_start") {
           const step: StepRecord = {
-            id: crypto.randomUUID(),
+            id: createId(),
             agent: event.agent,
             lane: event.lane,
             model: event.model,
@@ -245,6 +360,7 @@ export function WorkspaceClient() {
             output: "",
           };
           updateProject((value) => ({ ...value, steps: [...value.steps, step] }));
+          if (event.agent === "engineer") engineerStreams.delete(String(event.lane || 0));
           if (event.lane) {
             setLanes((currentLanes) =>
               currentLanes.map((lane) =>
@@ -271,10 +387,15 @@ export function WorkspaceClient() {
                 step.lane === event.lane &&
                 step.status === "running",
             );
-            if (index >= 0) steps[index] = { ...steps[index], output: steps[index].output + event.text };
+            if (index >= 0) {
+              const step = steps[index];
+              steps[index] = event.reasoning
+                ? { ...step, thinking: (step.thinking || "") + event.text }
+                : { ...step, output: step.output + event.text };
+            }
             return { ...value, steps };
           });
-          if (event.agent === "engineer") {
+          if (event.agent === "engineer" && !event.reasoning) {
             const key = String(event.lane || 0);
             const output = (engineerStreams.get(key) || "") + event.text;
             engineerStreams.set(key, output);
@@ -284,7 +405,7 @@ export function WorkspaceClient() {
                 setTimeout(() => {
                   previewTimers.delete(key);
                   applyPreview(extractHtml(engineerStreams.get(key) || ""), event);
-                }, 300),
+                }, 1000),
               );
             }
           }
@@ -300,11 +421,13 @@ export function WorkspaceClient() {
                 step.lane === event.lane &&
                 step.status === "running",
             );
-            if (index >= 0) steps[index] = { ...steps[index], status: "done", output: event.output };
+            if (index >= 0) {
+              steps[index] = { ...steps[index], status: "done", output: event.output, thinking: undefined };
+            }
             return { ...value, steps };
           });
-          if (planning && event.agent === "product") {
-            planParts.push(event.output);
+          if (ctx.planning && event.agent === "product") {
+            ctx.planParts = [...ctx.planParts, event.output];
           }
           return;
         }
@@ -333,7 +456,9 @@ export function WorkspaceClient() {
           if (event.lane) {
             setLanes((currentLanes) =>
               currentLanes.map((lane) =>
-                lane.lane === event.lane ? { ...lane, score: event.result.score } : lane,
+                lane.lane === event.lane
+                  ? { ...lane, score: event.result.score, review: event.result }
+                  : lane,
               ),
             );
           }
@@ -345,16 +470,27 @@ export function WorkspaceClient() {
           return;
         }
 
+        if (event.type === "fusion") {
+          ctx.fusionOutcome = event;
+          return;
+        }
+
         if (event.type === "repair_exhausted") {
           const target = event.lane ? `第 ${event.lane} 路方案` : "当前版本";
-          repairWarnings.push(
+          ctx.repairWarnings = [
+            ...ctx.repairWarnings,
             `${target}已达到 ${event.attempts} 轮自动修复上限，最终审查 ${event.result.score} 分，仍有 ${event.result.issues.length} 个问题。`,
-          );
+          ];
+          return;
+        }
+
+        if (event.type === "done") {
+          finished = true;
           return;
         }
 
         if (event.type === "error") {
-          generationError = true;
+          ctx.failed = true;
           updateProject((value) => ({
             ...value,
             messages: [...value.messages, { role: "assistant", content: `生成失败：${event.message}` }],
@@ -362,21 +498,8 @@ export function WorkspaceClient() {
         }
       };
 
-      try {
-        const body: GenerateRequest = {
-          prompt: prompt.trim(),
-          mode: approvedPlan ? "standard" : planning ? "plan" : fast ? "fast" : "standard",
-          race: activeRace,
-          currentHtml: first ? undefined : current.html || undefined,
-          history,
-          approvedPlan,
-        };
-        const response = await fetch("/atoms/api/generate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-          signal: controller.signal,
-        });
+      const consume = async (response: Response) => {
+        if (response.status === 404) throw new JobLostError();
         if (!response.ok || !response.body) throw new Error(`请求失败 (${response.status})`);
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -389,24 +512,43 @@ export function WorkspaceClient() {
           buffer = chunks.pop() || "";
           for (const chunk of chunks) {
             const line = chunk.split("\n").find((item) => item.startsWith("data:"));
-            if (line) handleEvent(JSON.parse(line.slice(5).trim()) as GenerationEvent);
+            if (!line) continue;
+            const event = JSON.parse(line.slice(5).trim()) as GenerationEvent;
+            if (event.type === "job") {
+              ctx.jobId = event.id;
+              jobRef.current = event.id;
+            } else {
+              handleEvent(event);
+              // "done" stays unconsumed so a reload during wrap-up replays it and finishes the run.
+              if (event.type !== "done") ctx.cursor += 1;
+            }
+            syncRun();
           }
         }
-        if (!activeRace && !generationError && latestHtml) {
+      };
+
+      try {
+        await consume(await request(controller.signal));
+        for (let retry = 1; !finished && ctx.jobId && retry <= 3; retry += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1000 * retry));
+          if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+          await consume(await fetch(jobUrl(ctx.jobId, ctx.cursor), { signal: controller.signal }));
+        }
+        if (!finished) throw new Error("与服务器的连接中断，生成未完成。");
+
+        if (!ctx.race && !ctx.fusion && !ctx.failed && latestHtml && latestHtml !== ctx.previousHtml && projectId) {
           try {
-            await saveWorkspaceVersion({
-              projectId: current.id,
-              prompt: prompt.trim(),
-              html: latestHtml,
-            });
+            await saveWorkspaceVersion({ projectId, prompt: ctx.prompt, html: latestHtml });
             setVersionRefresh((value) => value + 1);
           } catch {
             // A storage failure should not invalidate a completed generation.
           }
         }
-        if (!generationError) {
-          if (planning) {
-            const draft = parsePlanDraft(planParts.join("\n\n"));
+        if (abortRef.current !== controller) return;
+        updateProject((value) => ({ ...value, activeRun: undefined }));
+        if (!ctx.failed) {
+          if (ctx.planning) {
+            const draft = parsePlanDraft(ctx.planParts.join("\n\n"));
             setPlanDraft(draft);
             setSelections({});
             updateProject((value) => ({
@@ -421,9 +563,16 @@ export function WorkspaceClient() {
               updatedAt: Date.now(),
             }));
           } else {
-            const completionMessage = repairWarnings.length
-              ? `${repairWarnings.join("\n")}已保留最新生成结果，请继续提出修改或手动检查。`
-              : "应用已生成并通过审查，可以继续提出修改。";
+            const completionMessage = [
+              ctx.repairWarnings.length
+                ? `${ctx.repairWarnings.join("\n")}已保留最新生成结果，请继续提出修改或手动检查。`
+                : ctx.fusionOutcome
+                  ? ""
+                  : "应用已生成并通过审查，可以继续提出修改。",
+              ctx.fusionOutcome ? describeFusionOutcome(ctx.fusionOutcome) : "",
+            ]
+              .filter(Boolean)
+              .join("\n");
             updateProject((value) => ({
               ...value,
               messages: [...value.messages, { role: "assistant", content: completionMessage }],
@@ -432,53 +581,139 @@ export function WorkspaceClient() {
           }
         }
       } catch (error) {
-        if (error instanceof Error && error.name === "AbortError") {
-          updateProject((value) => ({
-            ...value,
-            html: previousHtml,
-            steps: value.steps.map((step) =>
-              step.status === "running"
-                ? { ...step, status: "stopped", output: step.output || "生成已停止。" }
-                : step,
-            ),
-            messages: [...value.messages, { role: "assistant", content: "已停止生成。" }],
-            updatedAt: Date.now(),
-          }));
-          setLanes((currentLanes) =>
-            currentLanes.map((lane) =>
-              lane.status === "done" ? lane : { ...lane, status: "stopped" },
-            ),
-          );
+        const aborted = error instanceof Error && error.name === "AbortError";
+        // Switching projects or unmounting only detaches from the job; it keeps running and can be resumed.
+        if (aborted && !stopRequested.current) return;
+        if (aborted) {
+          abandonRun(ctx.previousHtml, "已停止生成。", "stopped", "生成已停止。");
+        } else if (error instanceof JobLostError) {
+          abandonRun(ctx.previousHtml, error.message, "stopped", "生成任务已失效。");
         } else {
           const message = error instanceof Error ? error.message : "生成失败";
-          updateProject((value) => ({
-            ...value,
-            html: previousHtml,
-            steps: value.steps.map((step) =>
-              step.status === "running"
-                ? { ...step, status: "error", output: step.output || message }
-                : step,
-            ),
-            messages: [
-              ...value.messages,
-              { role: "assistant", content: message },
-            ],
-            updatedAt: Date.now(),
-          }));
-          setLanes((currentLanes) =>
-            currentLanes.map((lane) =>
-              lane.status === "done" ? lane : { ...lane, status: "error" },
-            ),
-          );
+          abandonRun(ctx.previousHtml, message, "error", message);
         }
       } finally {
         previewTimers.forEach(clearTimeout);
-        setGenerating(false);
-        abortRef.current = null;
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          jobRef.current = undefined;
+          setGenerating(false);
+        }
       }
     },
-    [fast, generating, updateProject, workflow],
+    [abandonRun, updateProject],
   );
+
+  const run = useCallback(
+    async (
+      prompt: string,
+      selectedRace: 0 | 2 | 3,
+      options?: { approvedPlan?: string; fusion?: FusionRequest },
+    ) => {
+      const current = projectRef.current;
+      if (!current || generating || !prompt.trim()) return;
+
+      const approvedPlan = options?.approvedPlan;
+      const fusion = options?.fusion;
+      const planning = workflow === "plan" && !approvedPlan && !fusion;
+      const first = current.messages.length === 0;
+      const activeRace = !current.html && !fast && !planning && !fusion ? selectedRace : 0;
+      const userMessage = {
+        role: "user" as const,
+        content: fusion ? describeFusion(fusion) : prompt.trim(),
+      };
+      const history = approvedPlan ? current.messages : [...current.messages, userMessage];
+      const activeRun: ActiveRun = {
+        cursor: 0,
+        prompt: prompt.trim(),
+        planning,
+        race: activeRace,
+        fusion: Boolean(fusion),
+        previousHtml: current.html,
+        planParts: [],
+        repairWarnings: [],
+      };
+      updateProject((value) => ({
+        ...value,
+        ...(approvedPlan
+          ? {}
+          : {
+              title: first ? prompt.trim().slice(0, 20) : value.title,
+              messages: [...value.messages, userMessage],
+            }),
+        activeRun,
+        updatedAt: Date.now(),
+      }));
+      setPlanDraft(null);
+      setSelections({});
+      setRecommended(undefined);
+      setMobileTab(planning ? "chat" : "preview");
+
+      if (fusion) {
+        setLanes((currentLanes) => [
+          ...currentLanes.filter((lane) => lane.style !== FUSED_STYLE),
+          {
+            lane: Math.max(...fusion.sources.map((source) => source.lane)) + 1,
+            model: "准备模型…",
+            style: FUSED_STYLE,
+            html: "",
+            status: "waiting",
+          },
+        ]);
+      } else if (activeRace) {
+        setLanes(
+          Array.from({ length: activeRace }, (_, index) => ({
+            lane: index + 1,
+            model: "准备模型…",
+            style: styles[index],
+            html: "",
+            status: "waiting" as const,
+          })),
+        );
+      } else {
+        setLanes([]);
+      }
+
+      const body: GenerateRequest = {
+        prompt: prompt.trim(),
+        mode: approvedPlan ? "standard" : planning ? "plan" : fast ? "fast" : "standard",
+        race: activeRace,
+        currentHtml: first ? undefined : current.html || undefined,
+        history,
+        approvedPlan,
+        fusion,
+      };
+      await follow(activeRun, (signal) =>
+        fetch(withBasePath("/api/generate"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal,
+        }),
+      );
+    },
+    [fast, follow, generating, updateProject, workflow],
+  );
+
+  useEffect(() => {
+    const activeRun = project?.activeRun;
+    if (!activeRun || abortRef.current) return;
+    const { jobId } = activeRun;
+    if (!jobId) return;
+    const timer = setTimeout(() => {
+      if (abortRef.current) return;
+      void follow(activeRun, (signal) => fetch(jobUrl(jobId, activeRun.cursor), { signal }));
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [follow, project?.activeRun]);
+
+  const stop = () => {
+    stopRequested.current = true;
+    if (jobRef.current) {
+      void fetch(jobUrl(jobRef.current), { method: "DELETE" }).catch(() => undefined);
+    }
+    abortRef.current?.abort();
+  };
 
   useEffect(() => {
     const prompt = searchParams.get("prompt");
@@ -552,7 +787,7 @@ export function WorkspaceClient() {
   };
 
   const newProject = () => {
-    abortRef.current?.abort();
+    detach();
     const next = createProject();
     projectRef.current = next;
     setProject(next);
@@ -564,26 +799,32 @@ export function WorkspaceClient() {
     router.replace(`/workspace?id=${next.id}`);
   };
 
-  const openProject = (selected: WorkspaceProject) => {
-    abortRef.current?.abort();
+  const openProject = (picked: WorkspaceProject) => {
+    detach();
+    const selected = settleSteps(picked);
     projectRef.current = selected;
     setProject(selected);
-    setLanes([]);
-    setRecommended(undefined);
+    setLanes(restoreLanes(selected));
+    setRecommended(selected.recommendedLane);
     setHistoryOpen(false);
     router.replace(`/workspace?id=${selected.id}`);
   };
 
   const deleteProject = (id: string) => {
     const next = projects.filter((item) => item.id !== id);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    saveProjects(next);
     setProjects(next);
     if (project?.id === id) newProject();
   };
 
   const chooseLane = (lane: LaneState) => {
     const current = projectRef.current;
-    updateProject((value) => ({ ...value, html: lane.html, updatedAt: Date.now() }));
+    updateProject((value) => ({
+      ...value,
+      html: lane.html,
+      raceArchive: { lanes, recommendedLane: recommended, chosenLane: lane.lane },
+      updatedAt: Date.now(),
+    }));
     setLanes([]);
     setRecommended(undefined);
     const lastPrompt = [...(current?.messages || [])]
@@ -598,6 +839,29 @@ export function WorkspaceClient() {
         .then(() => setVersionRefresh((value) => value + 1))
         .catch(() => undefined);
     }
+  };
+
+  const reopenRace = () => {
+    const archive = projectRef.current?.raceArchive;
+    if (!archive || generating) return;
+    setLanes(archive.lanes);
+    setRecommended(archive.recommendedLane);
+  };
+
+  const closeRace = () => {
+    setLanes([]);
+    setRecommended(undefined);
+  };
+
+  const fuseLanes = (baseLane: number, picks: FusionPicks) => {
+    const idea = projectRef.current?.messages.find((message) => message.role === "user")?.content;
+    const sources = lanes.flatMap((lane) =>
+      lane.style !== FUSED_STYLE && lane.html && lane.review
+        ? [{ lane: lane.lane, style: lane.style, html: lane.html, review: lane.review }]
+        : [],
+    );
+    if (!idea || sources.length < 2) return;
+    void run(idea, 0, { fusion: { baseLane, picks, sources } });
   };
 
   const restoreVersion = (version: WorkspaceVersion) => {
@@ -803,7 +1067,7 @@ export function WorkspaceClient() {
                   快速模式
                 </label>
                 {generating ? (
-                  <button type="button" onClick={() => abortRef.current?.abort()} className="flex items-center gap-1.5 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-600">
+                  <button type="button" onClick={stop} className="flex items-center gap-1.5 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-600">
                     <Square size={13} fill="currentColor" /> 停止
                   </button>
                 ) : (
@@ -823,6 +1087,10 @@ export function WorkspaceClient() {
             recommended={recommended}
             generating={generating}
             onSelectLane={chooseLane}
+            onFuse={fuseLanes}
+            chosenLane={project.raceArchive?.chosenLane}
+            onReopenRace={project.raceArchive && !generating ? reopenRace : undefined}
+            onCloseRace={project.html && !generating ? closeRace : undefined}
           />
         </div>
       </div>

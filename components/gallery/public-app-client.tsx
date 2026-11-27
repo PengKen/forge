@@ -10,15 +10,18 @@ import {
   Code2,
   MonitorPlay,
   PencilLine,
+  RefreshCw,
 } from "lucide-react";
 import type { CloudGalleryApp } from "@/lib/published-apps";
 import { createWorkspaceFromGallery } from "@/lib/gallery-storage";
 import { AccountMenu } from "@/components/auth/account-menu";
+import { withPreviewGuard } from "@/lib/preview-doc";
 
 export function PublicAppClient({ app }: { app: CloudGalleryApp }) {
   const router = useRouter();
   const [tab, setTab] = useState<"preview" | "code">("preview");
   const [copied, setCopied] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   const continueCreating = () => {
     const project = createWorkspaceFromGallery(app);
@@ -59,6 +62,16 @@ export function PublicAppClient({ app }: { app: CloudGalleryApp }) {
             <Code2 size={13} /> 代码
           </button>
         </div>
+        {tab === "preview" ? (
+          <button
+            type="button"
+            onClick={() => setRefreshKey((key) => key + 1)}
+            className="rounded-lg border border-border p-2 text-muted hover:text-foreground"
+            title="刷新预览"
+          >
+            <RefreshCw size={15} />
+          </button>
+        ) : null}
         <button
           type="button"
           onClick={copyLink}
@@ -83,8 +96,9 @@ export function PublicAppClient({ app }: { app: CloudGalleryApp }) {
         {tab === "preview" ? (
           <div className="h-full overflow-hidden rounded-xl border border-border bg-white shadow-sm">
             <iframe
+              key={refreshKey}
               title={app.title}
-              srcDoc={app.html}
+              srcDoc={withPreviewGuard(app.html)}
               sandbox="allow-scripts allow-forms allow-modals"
               className="h-full w-full bg-white"
             />

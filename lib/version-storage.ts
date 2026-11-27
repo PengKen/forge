@@ -1,3 +1,4 @@
+import { createId } from "./create-id";
 import type { WorkspaceVersion } from "./generation-types";
 
 const DB_NAME = "forge-workspace-versions";
@@ -47,7 +48,7 @@ export async function saveWorkspaceVersion(
   const database = await openDatabase();
   const record: WorkspaceVersion = {
     ...version,
-    id: crypto.randomUUID(),
+    id: createId(),
     createdAt: Date.now(),
   };
   try {

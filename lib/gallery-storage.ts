@@ -1,3 +1,4 @@
+import { createId } from "./create-id";
 import type { GalleryApp } from "./gallery-data";
 import type { WorkspaceProject } from "./generation-types";
 
@@ -15,7 +16,7 @@ const parseList = <T>(value: string | null): T[] => {
 
 export const createWorkspaceFromGallery = (app: GalleryApp) => {
   const project: WorkspaceProject = {
-    id: crypto.randomUUID(),
+    id: createId(),
     title: `${app.title} · 副本`,
     messages: [
       {

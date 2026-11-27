@@ -5,6 +5,7 @@ type StreamOptions = {
   temperature?: number;
   signal: AbortSignal;
   onToken: (token: string) => void;
+  onReasoning?: (token: string) => void;
 };
 
 const endpoint = () => {
@@ -14,7 +15,7 @@ const endpoint = () => {
 
 export async function streamChat(
   messages: Message[],
-  { model, temperature = 0.6, signal, onToken }: StreamOptions,
+  { model, temperature = 0.6, signal, onToken, onReasoning }: StreamOptions,
 ) {
   const response = await fetch(endpoint(), {
     method: "POST",
@@ -55,7 +56,10 @@ export async function streamChat(
       if (!data || data === "[DONE]") continue;
       try {
         const chunk = JSON.parse(data);
-        const token = chunk.choices?.[0]?.delta?.content;
+        const delta = chunk.choices?.[0]?.delta;
+        const reasoning = delta?.reasoning_content ?? delta?.reasoning;
+        if (typeof reasoning === "string" && reasoning) onReasoning?.(reasoning);
+        const token = delta?.content;
         if (typeof token === "string" && token) {
           output += token;
           onToken(token);

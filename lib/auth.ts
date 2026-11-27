@@ -1,15 +1,18 @@
 import "server-only";
+import { randomBytes } from "node:crypto";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { db } from "./db";
 import * as schema from "./db/schema";
 
-const baseURL = process.env.BETTER_AUTH_URL || "https://www.aifinanceenginner.com";
+if (!process.env.BETTER_AUTH_SECRET) {
+  console.warn("BETTER_AUTH_SECRET 未配置，已使用临时密钥，重启后登录会话会失效");
+}
 
 export const auth = betterAuth({
   appName: "Forge",
-  baseURL,
-  secret: process.env.BETTER_AUTH_SECRET,
+  baseURL: process.env.BETTER_AUTH_URL || undefined,
+  secret: process.env.BETTER_AUTH_SECRET || randomBytes(32).toString("base64"),
   database: drizzleAdapter(db, {
     provider: "mysql",
     schema,
@@ -19,7 +22,6 @@ export const auth = betterAuth({
     minPasswordLength: 8,
     maxPasswordLength: 128,
   },
-  trustedOrigins: [baseURL],
   advanced: {
     database: {
       generateId: "uuid",

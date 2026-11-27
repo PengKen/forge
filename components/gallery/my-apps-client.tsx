@@ -23,7 +23,7 @@ export function MyAppsClient({ initialApps }: { initialApps: CloudGalleryApp[] }
     app: CloudGalleryApp,
     status: "published" | "unpublished",
   ) => {
-    const response = await fetch(`/atoms/api/apps/${app.id}`, {
+    const response = await fetch(withBasePath(`/api/apps/${app.id}`), {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ status }),
@@ -36,7 +36,7 @@ export function MyAppsClient({ initialApps }: { initialApps: CloudGalleryApp[] }
 
   const remove = async (app: CloudGalleryApp) => {
     if (!window.confirm(`确认永久删除“${app.title}”吗？`)) return;
-    const response = await fetch(`/atoms/api/apps/${app.id}`, { method: "DELETE" });
+    const response = await fetch(withBasePath(`/api/apps/${app.id}`), { method: "DELETE" });
     if (response.ok) {
       setApps((current) => current.filter((item) => item.id !== app.id));
     }
